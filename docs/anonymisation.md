@@ -147,9 +147,7 @@ anon := goanon.NewAnonymizer(rec, goanon.Config{
 Ce qui est rapproché :
 
 - une PER d'un seul mot, quand ce mot est le dernier mot (ou, avec
-  `MergeFirstNames`, un autre mot à majuscule) d'**un seul** nom complet connu.
-  Un même nom écrit avec un autre espacement (espace double ou insécable) reste
-  un seul nom ;
+  `MergeFirstNames`, un autre mot à majuscule) d'**un seul** nom complet connu ;
 - dans un appel, quel que soit l'ordre : « Kerjean… puis Erwan Kerjean » donne
   un seul placeholder, numéroté à la première mention ;
 - dans une `Session`, d'un segment à l'autre : la session retient les noms
@@ -168,7 +166,10 @@ Ce qui ne l'est pas :
   la forme d'une variante (« Kerjean » détecté en LOC garde son placeholder et
   se restitue « Kerjean »), les pronoms, surnoms et diminutifs ;
 - les particules, même avec une majuscule (« Le » de « Marie Le Goff », « De »,
-  « Van »…) : ce ne sont pas des mots de nom ;
+  « Van »…) : ce ne sont pas des mots de nom. Un nom composé à particule
+  (« Le Goff ») n'est pas un nom complet : « Goff » seul ne lui est pas
+  rapproché. Il porte pourtant « Goff », qu'il rend ambigu face à une autre
+  personne (« Marie Le Goff ») ;
 - sous les stratégies `hash` et `redact`, et sans `ConsistentMap` : l'option
   est sans effet.
 
@@ -192,21 +193,29 @@ PER dont le premier mot est un nom de commerce ou de profession (« Menuiserie �
 classe aussi parfois le nom seul en LOC (« l'atelier Kerjean ») : un LOC n'est
 jamais rapproché d'une PER, et ce cas reste ouvert.
 
-La session retient les noms complets dans une table, qui contient des données
-personnelles : elle vit jusqu'à `Close()` et figure dans le `SessionState`.
+La session retient les noms complets, et les noms composés à particule, dans
+une table qui contient des données personnelles : elle vit jusqu'à `Close()` et figure dans le `SessionState`.
 `PrimeNames` y écrit toujours, que l'anonymiseur rapproche les noms ou non : ne
 l'appeler que pour un anonymiseur qui a `MergeNameVariants`. `SetMaxEntities`
 borne aussi cette table : `Anonymize` et `PrimeNames` refusent avec
 `ErrSessionFull` un appel qui la ferait dépasser. Un `SessionState` de version
 1 ou 2 qui porte des noms est refusé (`ErrInvalidSessionState`).
 
+Le rapprochement approximatif, avec ou sans cette option, réduit toute suite
+d'espaces à une espace : « Erwan Kerjean » écrit avec une espace double ou
+insécable, fréquent à l'extraction d'un PDF ou d'un DOCX, est la même valeur et
+porte le même placeholder. Sous `WithIndexKey`, l'index d'une forme qui
+contient de telles espaces change donc une fois par rapport aux versions
+précédentes.
+
 `ConsistencyPass` remplace aussi les mots d'un nom complet que le détecteur a
 manqués ailleurs (« Kerjean » seul après « Erwan Kerjean »), avec ou sans
 `MergeNameVariants`. Deux cas restent en clair, par prudence :
 
-- un nom de famille porté par deux noms complets distincts : ses occurrences
-  seules non détectées pourraient désigner l'un ou l'autre. Un nom de famille
-  courant (« Martin ») tombe souvent dans ce cas ; seul le détecteur, ou la
+- un nom de famille porté par deux noms distincts, nom composé à particule
+  compris (« Marie Le Goff » et « Le Goff ») : ses occurrences seules non
+  détectées pourraient désigner l'un ou l'autre. Un nom de famille courant
+  (« Martin ») tombe souvent dans ce cas ; seul le détecteur, ou la
   vérification stricte, les couvre ;
 - une particule (« Le », « De ») : la remplacer masquerait chaque article du
   texte.

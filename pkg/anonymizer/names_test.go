@@ -530,14 +530,72 @@ func TestMergeNames_NamesCap(t *testing.T) {
 	}
 }
 
-// Deux détections d'un même nom qui ne diffèrent que par l'espacement sont
-// une seule personne : le nom seul reste rapproché.
+// Un même nom écrit avec un autre espacement (double, insécable) est une seule
+// personne : un seul placeholder pour toutes ses formes et pour le nom seul,
+// dans un appel comme d'un segment à l'autre.
 func TestMergeNames_InternalWhitespaceIsOneName(t *testing.T) {
-	text := "Erwan Kerjean, Erwan  Kerjean, Erwan\u00a0Kerjean. Kerjean a payé."
-	rec := names("Erwan Kerjean", "Erwan  Kerjean", "Erwan\u00a0Kerjean", "Kerjean")
-	res := anonymizeWith(t, mergeConfig(), rec, text)
-	if got := res.Mapping[placeholderOf(t, res, "Kerjean")]; !strings.HasPrefix(got, "Erwan") {
-		t.Errorf("Kerjean non rapproché : restitué %q", got)
+	spellings := []string{"Erwan Kerjean", "Erwan  Kerjean", "Erwan\u00a0Kerjean"}
+	rec := names(append(spellings, "Kerjean")...)
+
+	res := anonymizeWith(t, mergeConfig(), rec, "Erwan Kerjean, Erwan  Kerjean, Erwan\u00a0Kerjean. Kerjean a payé.")
+	want := placeholderOf(t, res, "Erwan Kerjean")
+	for _, form := range append(spellings[1:], "Kerjean") {
+		if got := placeholderOf(t, res, form); got != want {
+			t.Errorf("%q : %s, want %s", form, got, want)
+		}
+	}
+
+	sess := NewSession()
+	first := anonymizeWith(t, mergeConfig(), rec, "Erwan Kerjean.", WithSession(sess))
+	second := anonymizeWith(t, mergeConfig(), rec, "Erwan  Kerjean, Erwan\u00a0Kerjean et Kerjean.", WithSession(sess))
+	want = placeholderOf(t, first, "Erwan Kerjean")
+	for _, form := range append(spellings[1:], "Kerjean") {
+		if got := placeholderOf(t, second, form); got != want {
+			t.Errorf("segment suivant, %q : %s, want %s", form, got, want)
+		}
+	}
+}
+
+// ConsistencyPass retrouve une occurrence manquée écrite avec l'espacement de
+// la forme détectée : la clé de rapprochement réduit les espaces, pas la
+// comparaison au texte.
+func TestConsistencyPass_MissedFormKeepsItsSpacing(t *testing.T) {
+	text := "Erwan  Kerjean écrit. Puis Erwan  Kerjean répond."
+	cfg := Config{Strategy: TagReplace, ConsistentMap: true, Passes: []AnonymizePass{ConsistencyPass()}}
+	res := anonymizeWith(t, cfg, &mockRecognizer{entities: []ner.Entity{occurrence(t, text, "Erwan  Kerjean", 0, ner.TypePER)}}, text)
+	if want := "[PERSON_1] écrit. Puis [PERSON_1] répond."; res.Text != want {
+		t.Errorf("got %q, want %q", res.Text, want)
+	}
+}
+
+// Un nom composé à particule (« Le Goff ») porte son mot de nom : face à une
+// autre personne (« Marie Le Goff »), « Goff » est ambigu. ConsistencyPass le
+// laisse en clair plutôt que de le donner à l'une des deux, et le
+// rapprochement ne lui donne pas le placeholder de « Marie Le Goff ».
+func TestMergeNames_CompoundSurnameMakesWordAmbiguous(t *testing.T) {
+	text := "Marie Le Goff et Le Goff signent. Goff a payé."
+	ents := []ner.Entity{
+		occurrence(t, text, "Marie Le Goff", 0, ner.TypePER),
+		occurrence(t, text, "Le Goff", 1, ner.TypePER),
+	}
+	for _, merge := range []bool{false, true} {
+		cfg := Config{Strategy: TagReplace, ConsistentMap: true, MergeNameVariants: merge, Passes: []AnonymizePass{ConsistencyPass()}}
+		res := anonymizeWith(t, cfg, &mockRecognizer{entities: ents}, text)
+		if want := "[PERSON_1] et [PERSON_2] signent. Goff a payé."; res.Text != want {
+			t.Errorf("MergeNameVariants=%v : got %q, want %q", merge, res.Text, want)
+		}
+	}
+
+	res := anonymizeWith(t, mergeConfig(), names("Marie Le Goff", "Le Goff", "Goff"), text)
+	if placeholderOf(t, res, "Goff") == placeholderOf(t, res, "Marie Le Goff") {
+		t.Errorf("« Goff » rapproché de « Marie Le Goff » malgré « Le Goff »")
+	}
+
+	// Seul, « Le Goff » n'est pas un nom complet : aucune variante ne lui est
+	// rapprochée.
+	res = anonymizeWith(t, mergeConfig(), names("Le Goff", "Goff"), "Le Goff signe. Goff a payé.")
+	if placeholderOf(t, res, "Goff") == placeholderOf(t, res, "Le Goff") {
+		t.Errorf("« Goff » rapproché de « Le Goff »")
 	}
 }
 

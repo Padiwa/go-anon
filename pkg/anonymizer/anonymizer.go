@@ -484,7 +484,7 @@ func (a *Anonymizer) Anonymize(ctx context.Context, text string, opts ...Anonymi
 		var names []string
 		if a.mergeNames() {
 			for _, ent := range entities {
-				if ent.Type == ner.TypePER && !isSecretSurface(ent.Text) && isFullName(ent.Text) {
+				if ent.Type == ner.TypePER && !isSecretSurface(ent.Text) && carriesName(ent.Text) {
 					names = append(names, ent.Text)
 				}
 			}
@@ -662,7 +662,7 @@ func ConsistencyPass() AnonymizePass {
 			if placeholder == "" {
 				continue
 			}
-			cacheKey := normalizeForFuzzy(ent.Text)
+			cacheKey := foldCase(ent.Text)
 			if _, exists := canonicalMap[cacheKey]; !exists {
 				canonicalMap[cacheKey] = placeholder
 			}
@@ -775,7 +775,7 @@ func ConsistencyPass() AnonymizePass {
 					if candidate != entry.substr {
 						continue
 					}
-				} else if normalizeForFuzzy(candidate) != entry.substr {
+				} else if foldCase(candidate) != entry.substr {
 					continue
 				}
 				if !isWordBoundary(text, pos, end) {
@@ -1039,7 +1039,21 @@ func typePriority(t ner.EntityType) int {
 	}
 }
 
+// normalizeForFuzzy est la clé du rapprochement approximatif (cache de
+// cohérence, index sous WithIndexKey) : en minuscules, et toute suite
+// d'espaces (double, insécable, tabulation) réduite à une espace. « Erwan
+// Kerjean » et « Erwan  Kerjean », fréquent à l'extraction d'un PDF ou d'un
+// DOCX, sont une seule valeur.
 func normalizeForFuzzy(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+// foldCase met s en minuscules et retire les espaces de bord, sans toucher aux
+// espaces internes. ConsistencyPass compare une forme à une tranche du texte
+// de même longueur en octets : réduire les espaces internes de la forme
+// l'empêcherait de retrouver une occurrence écrite avec l'espacement
+// d'origine.
+func foldCase(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 

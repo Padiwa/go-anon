@@ -33,6 +33,11 @@ type nameOwner struct {
 	// ambiguous : le mot appartient à plusieurs noms complets distincts ; il
 	// ne rapproche plus rien.
 	ambiguous bool
+	// carrierOnly : le mot vient d'une forme de plusieurs mots qui n'a qu'un
+	// mot de nom (« Le Goff ») : elle porte le mot, et le rend ambigu face à
+	// un autre nom (« Marie Le Goff »), mais n'est pas un nom complet auquel
+	// rapprocher une variante.
+	carrierOnly bool
 }
 
 // nameIndex associe un mot de nom normalisé au nom complet qui le porte.
@@ -91,26 +96,33 @@ func singleNameWord(text string) (string, bool) {
 	return normalizeForFuzzy(word), true
 }
 
-// isFullName indique si text est un nom complet : au moins deux mots de nom.
-func isFullName(text string) bool {
-	return len(nameWords(text)) >= 2
+// carriesName indique si text porte des mots de nom pour l'index : une forme
+// de plusieurs mots avec au moins un mot de nom. Un nom complet (« Erwan
+// Kerjean ») en est une, mais aussi un nom composé à particule (« Le Goff »),
+// qui ne compte qu'un mot de nom une fois la particule écartée.
+func carriesName(text string) bool {
+	return len(strings.Fields(text)) >= 2 && len(nameWords(text)) >= 1
 }
 
-// add inscrit un nom complet dans l'index. Un mot déjà porté par un autre nom
-// complet (forme normalisée différente) devient ambigu.
+// add inscrit dans l'index les mots de nom d'une forme de plusieurs mots
+// (carriesName). Un mot déjà porté par un autre nom (mots de nom différents)
+// devient ambigu. Une forme qui n'a qu'un mot de nom (« Le Goff ») le porte
+// sans en être le nom complet : elle compte pour l'ambiguïté, mais aucune
+// variante ne lui est rapprochée.
 func (ix nameIndex) add(fullName string) {
-	words := nameWords(fullName)
-	if len(words) < 2 {
+	if !carriesName(fullName) {
 		return
 	}
+	words := nameWords(fullName)
 	id := strings.Join(words, " ")
 	key := normalizeForFuzzy(fullName)
+	carrierOnly := len(words) < 2
 	for i, w := range words {
 		surname := i == len(words)-1
 		owner, seen := ix[w]
 		switch {
 		case !seen:
-			ix[w] = nameOwner{id: id, key: key, canonical: fullName, surname: surname}
+			ix[w] = nameOwner{id: id, key: key, canonical: fullName, surname: surname, carrierOnly: carrierOnly}
 		case owner.ambiguous:
 		case owner.id != id:
 			ix[w] = nameOwner{ambiguous: true}
@@ -126,7 +138,7 @@ func (ix nameIndex) add(fullName string) {
 // non ambigu, et nom de famille sauf si firstNames.
 func (ix nameIndex) lookup(word string, firstNames bool) (nameOwner, bool) {
 	owner, ok := ix[word]
-	if !ok || owner.ambiguous {
+	if !ok || owner.ambiguous || owner.carrierOnly {
 		return nameOwner{}, false
 	}
 	if !owner.surname && !firstNames {
@@ -181,7 +193,7 @@ func (s *Session) PrimeNames(entities []ner.Entity) error {
 	}
 	var fresh []string
 	for _, ent := range entities {
-		if ent.Type != ner.TypePER || s.hasSecret(ent.Text) || !isFullName(ent.Text) {
+		if ent.Type != ner.TypePER || s.hasSecret(ent.Text) || !carriesName(ent.Text) {
 			continue
 		}
 		fresh = append(fresh, ent.Text)
