@@ -307,17 +307,26 @@ func (a *Anonymizer) Anonymize(ctx context.Context, text string, opts ...Anonymi
 				exact = true
 				break
 			}
-			if owner, ok := variants[normalizeForFuzzy(ent.Text)]; ok {
+			// Seule une PER est une variante : un lieu ou une organisation
+			// de même forme (« Kerjean » classé LOC) garde son placeholder,
+			// sans quoi la restitution lui rendrait le nom de la personne.
+			if owner, ok := variants[normalizeForFuzzy(ent.Text)]; ok && ent.Type == ner.TypePER {
 				placeholder, err := a.variantReplacement(ent, owner, counters, consistentCache, secrets, result, params)
 				if err != nil {
 					return nil, err
 				}
 				if placeholder != "" {
 					variantPlaceholders[normalizeForFuzzy(ent.Text)] = placeholder
-					// La variante n'écrase pas la valeur du mapping : le
-					// placeholder restitue le nom complet.
+					// Le mapping reçoit le nom complet, jamais la variante : le
+					// placeholder restitue le nom complet. Une valeur déjà
+					// présente (appel ou session) est gardée, pour que la forme
+					// restituée ne change pas de casse d'un appel à l'autre.
 					if _, ok := result.Mapping[placeholder]; !ok {
-						result.Mapping[placeholder] = owner.canonical
+						value, known := params.session.mapping()[placeholder]
+						if !known {
+							value = owner.canonical
+						}
+						result.Mapping[placeholder] = value
 					}
 					// Le nom complet est inscrit à son placeholder s'il ne l'est
 					// pas encore : une session restaurée reconstruit le cache
@@ -373,7 +382,7 @@ func (a *Anonymizer) Anonymize(ctx context.Context, text string, opts ...Anonymi
 				return nil, err
 			}
 			entityReplacements[i] = block
-		case !ner.IsSecretType(ent.Type) && !sharedWithSecret[ent.Text] && variantPlaceholders[normalizeForFuzzy(ent.Text)] != "":
+		case ent.Type == ner.TypePER && !sharedWithSecret[ent.Text] && variantPlaceholders[normalizeForFuzzy(ent.Text)] != "":
 			entityReplacements[i] = variantPlaceholders[normalizeForFuzzy(ent.Text)]
 		case useConsistentCache && !ner.IsSecretType(ent.Type) && !sharedWithSecret[ent.Text]:
 			entityReplacements[i] = consistentCache[normalizeForFuzzy(ent.Text)]
@@ -471,6 +480,18 @@ func (a *Anonymizer) Anonymize(ctx context.Context, text string, opts ...Anonymi
 				return nil, fmt.Errorf("%w : %d > %d", ErrSessionFull, projected, params.session.maxEntities)
 			}
 		}
+		// La table des noms (MergeNameVariants) est bornée au même plafond.
+		var names []string
+		if a.mergeNames() {
+			for _, ent := range entities {
+				if ent.Type == ner.TypePER && !isSecretSurface(ent.Text) && isFullName(ent.Text) {
+					names = append(names, ent.Text)
+				}
+			}
+			if err := params.session.checkNamesCap(names); err != nil {
+				return nil, err
+			}
+		}
 		// strings.Clone coupe le lien avec le tableau d'octets du texte source :
 		// une forme de surface est une sous-chaîne du document, la conserver telle
 		// quelle retiendrait tout le document en mémoire tant que la session vit.
@@ -486,12 +507,8 @@ func (a *Anonymizer) Anonymize(ctx context.Context, text string, opts ...Anonymi
 				params.session.secrets[strings.Clone(secret)] = struct{}{}
 			}
 		}
-		if a.mergeNames() {
-			for _, ent := range entities {
-				if ent.Type == ner.TypePER && !isSecretSurface(ent.Text) && isFullName(ent.Text) {
-					params.session.addName(ent.Text)
-				}
-			}
+		for _, name := range names {
+			params.session.addName(name)
 		}
 	}
 
@@ -665,16 +682,12 @@ func ConsistencyPass() AnonymizePass {
 			if placeholder == "" {
 				continue
 			}
-			tokens := strings.Fields(ent.Text)
-			if len(tokens) <= 1 {
+			// Les mots de nom, sans les particules : « Le » de « Marie Le
+			// Goff » remplacerait sinon chaque article « le » du texte.
+			if len(strings.Fields(ent.Text)) <= 1 {
 				continue
 			}
-			for _, tok := range tokens {
-				runes := []rune(tok)
-				if len(runes) == 0 || !unicode.IsUpper(runes[0]) {
-					continue
-				}
-				norm := normalizeForFuzzy(tok)
+			for _, norm := range nameWords(ent.Text) {
 				if names[norm].ambiguous {
 					continue
 				}

@@ -163,7 +163,9 @@ chargé (`-gazetteers "firstnames:…"`). Sans lui, il dégénère vers l'équil
   information de moins cachée. Le risque principal est la fusion à tort de deux
   homonymes ; un mot porté par deux noms complets distincts ne rapproche donc
   rien. La table des noms complets retenue par la session est une donnée
-  personnelle : elle est vidée par `Close()` et sérialisée dans `SessionState`.
+  personnelle : elle est vidée par `Close()`, sérialisée dans `SessionState`, et
+  bornée par `SetMaxEntities` comme le mapping. `PrimeNames` la remplit même
+  sans l'option : n'amorcer que la session d'un anonymiseur qui rapproche.
 - **Rappel imparfait** (§ 2.2) : le mode strict garantit le traitement du
   _détecté_, pas l'exhaustivité de la détection.
 - **Modèles non signés à ce jour.** Le mécanisme de vérification Ed25519 est

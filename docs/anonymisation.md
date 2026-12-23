@@ -147,7 +147,9 @@ anon := goanon.NewAnonymizer(rec, goanon.Config{
 Ce qui est rapproché :
 
 - une PER d'un seul mot, quand ce mot est le dernier mot (ou, avec
-  `MergeFirstNames`, un autre mot à majuscule) d'**un seul** nom complet connu ;
+  `MergeFirstNames`, un autre mot à majuscule) d'**un seul** nom complet connu.
+  Un même nom écrit avec un autre espacement (espace double ou insécable) reste
+  un seul nom ;
 - dans un appel, quel que soit l'ordre : « Kerjean… puis Erwan Kerjean » donne
   un seul placeholder, numéroté à la première mention ;
 - dans une `Session`, d'un segment à l'autre : la session retient les noms
@@ -162,8 +164,11 @@ Ce qui ne l'est pas :
   rendu ne change pas. Pour la rapprocher aussi, détecter d'abord tous les
   segments (`Anonymizer.Detect`), amorcer la session avec
   `Session.PrimeNames(entités)`, puis anonymiser ;
-- une forme de secret réversible, une entité d'un autre type que PER
-  (« Menuiserie Kerjean » en ORG), les pronoms, surnoms et diminutifs ;
+- une forme de secret réversible, une entité d'un autre type que PER, même de
+  la forme d'une variante (« Kerjean » détecté en LOC garde son placeholder et
+  se restitue « Kerjean »), les pronoms, surnoms et diminutifs ;
+- les particules, même avec une majuscule (« Le » de « Marie Le Goff », « De »,
+  « Van »…) : ce ne sont pas des mots de nom ;
 - sous les stratégies `hash` et `redact`, et sans `ConsistentMap` : l'option
   est sans effet.
 
@@ -181,10 +186,34 @@ Kerjean » en PER) : « Kerjean » est alors porté par deux PER, jugé ambigu, 
 plus rien n'est rapproché. `WithOrganizationReclassify()` reclasse en ORG une
 PER dont le premier mot est un nom de commerce ou de profession (« Menuiserie »,
 « Garage », « Cabinet »…) ou qui contient une forme juridique (« SARL »,
-« SCI »…). Les listes sont `DefaultOrganizationPrefixes` et
-`DefaultLegalForms` ; `OrganizationReclassifyFilter(préfixes, formes)` en prend
-d'autres. Le CRF classe aussi parfois le nom seul en LOC (« l'atelier
-Kerjean ») : un LOC n'est jamais rapproché d'une PER, et ce cas reste ouvert.
+« SCI »…). Les listes sont `DefaultOrganizationPrefixes()` et
+`DefaultLegalForms()`, qui en rendent une copie ;
+`OrganizationReclassifyFilter(préfixes, formes)` en prend d'autres. Le CRF
+classe aussi parfois le nom seul en LOC (« l'atelier Kerjean ») : un LOC n'est
+jamais rapproché d'une PER, et ce cas reste ouvert.
+
+La session retient les noms complets dans une table, qui contient des données
+personnelles : elle vit jusqu'à `Close()` et figure dans le `SessionState`.
+`PrimeNames` y écrit toujours, que l'anonymiseur rapproche les noms ou non : ne
+l'appeler que pour un anonymiseur qui a `MergeNameVariants`. `SetMaxEntities`
+borne aussi cette table : `Anonymize` et `PrimeNames` refusent avec
+`ErrSessionFull` un appel qui la ferait dépasser. Un `SessionState` de version
+1 ou 2 qui porte des noms est refusé (`ErrInvalidSessionState`).
+
+`ConsistencyPass` remplace aussi les mots d'un nom complet que le détecteur a
+manqués ailleurs (« Kerjean » seul après « Erwan Kerjean »), avec ou sans
+`MergeNameVariants`. Deux cas restent en clair, par prudence :
+
+- un nom de famille porté par deux noms complets distincts : ses occurrences
+  seules non détectées pourraient désigner l'un ou l'autre. Un nom de famille
+  courant (« Martin ») tombe souvent dans ce cas ; seul le détecteur, ou la
+  vérification stricte, les couvre ;
+- une particule (« Le », « De ») : la remplacer masquerait chaque article du
+  texte.
+
+Une forme détectée seule (« Dupont » en PER) garde, pour ses occurrences
+manquées, son propre placeholder plutôt que celui du nom complet qui contient
+le même mot.
 
 Le CRF découpe ses séquences aux fins de ligne et de phrase, pas aux
 tabulations : dans un tableau collé en texte, « Jean Dupont⇥Rennes » peut sortir

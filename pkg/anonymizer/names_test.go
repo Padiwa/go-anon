@@ -447,6 +447,163 @@ func TestConsistencyPass_MissedFullNameIsOnePlaceholder(t *testing.T) {
 	}
 }
 
+// occurrence retourne l'entité de type typ sur la n-ième occurrence (à partir
+// de 0) de surface dans text.
+func occurrence(t *testing.T, text, surface string, n int, typ ner.EntityType) ner.Entity {
+	t.Helper()
+	pos := 0
+	for i := 0; ; i++ {
+		idx := strings.Index(text[pos:], surface)
+		if idx < 0 {
+			t.Fatalf("occurrence %d de %q absente de %q", n, surface, text)
+		}
+		if i == n {
+			start := pos + idx
+			return ner.Entity{Text: surface, Type: typ, Start: start, End: start + len(surface), Confidence: 1}
+		}
+		pos += idx + len(surface)
+	}
+}
+
+// Un LOC ou un ORG qui a la forme d'une variante garde son propre placeholder
+// et se restitue tel quel, avant comme après la PER.
+func TestMergeNames_SameSurfaceOtherTypeIsNotMerged(t *testing.T) {
+	for _, typ := range []ner.EntityType{ner.TypeLOC, ner.TypeORG} {
+		for _, text := range []string{"Erwan Kerjean, Kerjean, Kerjean.", "Kerjean, Erwan Kerjean, Kerjean."} {
+			full := strings.Index(text, "Erwan Kerjean")
+			var ents []ner.Entity
+			ents = append(ents, ner.Entity{Text: "Erwan Kerjean", Type: ner.TypePER, Start: full, End: full + 13, Confidence: 1})
+			// La première occurrence de « Kerjean » seul est la PER, l'autre
+			// le type testé.
+			var lone []ner.Entity
+			for i := 0; i < 3; i++ {
+				e := occurrence(t, text, "Kerjean", i, ner.TypePER)
+				if e.Start >= full && e.Start < full+13 {
+					continue
+				}
+				lone = append(lone, e)
+			}
+			lone[1].Type = typ
+			ents = append(ents, lone...)
+			sort.Slice(ents, func(i, j int) bool { return ents[i].Start < ents[j].Start })
+
+			res := anonymizeWith(t, mergeConfig(), &mockRecognizer{entities: ents}, text)
+			back, err := Deanonymize(res.Text, res.Mapping)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// La PER seule restitue le nom complet, l'autre type sa forme.
+			const want = "Erwan Kerjean, Erwan Kerjean, Kerjean."
+			if back != want {
+				t.Errorf("%s, %q : restitué %q, want %q (anonymisé %q)", typ, text, back, want, res.Text)
+			}
+		}
+	}
+}
+
+// Le plafond de la session borne aussi la table des noms : PrimeNames refuse
+// sans rien retenir, Anonymize refuse sans rien écrire.
+func TestMergeNames_NamesCap(t *testing.T) {
+	sess := NewSession()
+	sess.SetMaxEntities(2)
+	three := []ner.Entity{
+		{Text: "Erwan Kerjean", Type: ner.TypePER},
+		{Text: "Anne Le Goff", Type: ner.TypePER},
+		{Text: "Paul Morvan", Type: ner.TypePER},
+	}
+	if err := sess.PrimeNames(three); !errors.Is(err, ErrSessionFull) {
+		t.Fatalf("PrimeNames au-delà du plafond : %v, want ErrSessionFull", err)
+	}
+	if len(sess.names) != 0 {
+		t.Fatalf("PrimeNames refusé a retenu %d noms", len(sess.names))
+	}
+	// Un nom déjà retenu, sous un autre espacement, ne compte pas deux fois.
+	if err := sess.PrimeNames(append(three[:2:2], ner.Entity{Text: "Erwan  Kerjean", Type: ner.TypePER})); err != nil {
+		t.Fatalf("PrimeNames dans le plafond : %v", err)
+	}
+	_, err := New(names("Paul Morvan"), mergeConfig()).Anonymize(context.Background(), "Paul Morvan.", WithSession(sess))
+	if !errors.Is(err, ErrSessionFull) {
+		t.Fatalf("Anonymize au-delà du plafond des noms : %v, want ErrSessionFull", err)
+	}
+	if len(sess.names) != 2 || len(sess.Mapping) != 0 {
+		t.Errorf("appel refusé mais session modifiée : %d noms, %d entrées", len(sess.names), len(sess.Mapping))
+	}
+}
+
+// Deux détections d'un même nom qui ne diffèrent que par l'espacement sont
+// une seule personne : le nom seul reste rapproché.
+func TestMergeNames_InternalWhitespaceIsOneName(t *testing.T) {
+	text := "Erwan Kerjean, Erwan  Kerjean, Erwan\u00a0Kerjean. Kerjean a payé."
+	rec := names("Erwan Kerjean", "Erwan  Kerjean", "Erwan\u00a0Kerjean", "Kerjean")
+	res := anonymizeWith(t, mergeConfig(), rec, text)
+	if got := res.Mapping[placeholderOf(t, res, "Kerjean")]; !strings.HasPrefix(got, "Erwan") {
+		t.Errorf("Kerjean non rapproché : restitué %q", got)
+	}
+}
+
+// Un état antérieur à la version 3 ne peut pas porter de noms.
+func TestMergeNames_NamesInOldStateAreRefused(t *testing.T) {
+	for _, v := range []int{1, 2} {
+		_, err := NewSessionFromState(SessionState{Version: v, Names: []string{"Erwan Kerjean"}})
+		if !errors.Is(err, ErrInvalidSessionState) {
+			t.Errorf("version %d avec noms : %v, want ErrInvalidSessionState", v, err)
+		}
+	}
+}
+
+// Une particule capitalisée (« Le » de « Marie Le Goff ») n'est pas un mot de
+// nom : ConsistencyPass ne remplace pas l'article, et un « Le » seul détecté
+// en PER n'est pas rapproché, même avec MergeFirstNames.
+func TestMergeNames_ParticlesAreNotNameWords(t *testing.T) {
+	text := "Marie Le Goff habite le bourg. Le Goff a payé."
+	cfg := Config{Strategy: TagReplace, ConsistentMap: true, Passes: []AnonymizePass{ConsistencyPass()}}
+	res := anonymizeWith(t, cfg, &mockRecognizer{entities: []ner.Entity{occurrence(t, text, "Marie Le Goff", 0, ner.TypePER)}}, text)
+	if want := "[PERSON_1] habite le bourg. Le [PERSON_1] a payé."; res.Text != want {
+		t.Errorf("ConsistencyPass : got %q, want %q", res.Text, want)
+	}
+
+	cfg = mergeConfig()
+	cfg.MergeFirstNames = true
+	res = anonymizeWith(t, cfg, names("Marie Le Goff", "Le"), "Marie Le Goff. Le.")
+	if placeholderOf(t, res, "Le") == placeholderOf(t, res, "Marie Le Goff") {
+		t.Errorf("« Le » rapproché de « Marie Le Goff »")
+	}
+}
+
+// ConsistencyPass, sans MergeNameVariants : un nom seul détecté à part
+// (« Dupont », peut-être un homonyme) garde son placeholder pour ses
+// occurrences manquées. La forme exacte d'une entité passe avant les mots
+// d'un nom complet.
+func TestConsistencyPass_LoneSurnameKeepsItsOwnPlaceholder(t *testing.T) {
+	text := "Jean Dupont signe. Dupont répond. Dupont part."
+	cfg := Config{Strategy: TagReplace, ConsistentMap: true, Passes: []AnonymizePass{ConsistencyPass()}}
+	rec := &mockRecognizer{entities: []ner.Entity{
+		occurrence(t, text, "Jean Dupont", 0, ner.TypePER),
+		occurrence(t, text, "Dupont", 1, ner.TypePER),
+	}}
+	res := anonymizeWith(t, cfg, rec, text)
+	if want := "[PERSON_1] signe. [PERSON_2] répond. [PERSON_2] part."; res.Text != want {
+		t.Errorf("got %q, want %q", res.Text, want)
+	}
+}
+
+// ConsistencyPass : un nom de famille porté par deux noms complets est
+// ambigu, et ses occurrences seules non détectées restent en clair. Le
+// rattacher à l'un des deux nommerait peut-être la mauvaise personne ; seul
+// le détecteur, ou la vérification stricte, peut les couvrir.
+func TestConsistencyPass_SharedSurnameStaysInClear(t *testing.T) {
+	text := "Erwan Kerjean et Anne Kerjean. Kerjean a payé."
+	cfg := Config{Strategy: TagReplace, ConsistentMap: true, Passes: []AnonymizePass{ConsistencyPass()}}
+	rec := &mockRecognizer{entities: []ner.Entity{
+		occurrence(t, text, "Erwan Kerjean", 0, ner.TypePER),
+		occurrence(t, text, "Anne Kerjean", 0, ner.TypePER),
+	}}
+	res := anonymizeWith(t, cfg, rec, text)
+	if want := "[PERSON_1] et [PERSON_2]. Kerjean a payé."; res.Text != want {
+		t.Errorf("got %q, want %q", res.Text, want)
+	}
+}
+
 // FuzzMergeNames : avec le rapprochement des noms et les passes par défaut,
 // l'anonymisation ne panique pas, la vérification stricte ne trouve aucune
 // fuite, et la restitution ne laisse aucun placeholder.

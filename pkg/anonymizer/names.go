@@ -1,6 +1,7 @@
 package anonymizer
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 
@@ -17,6 +18,11 @@ import (
 
 // nameOwner décrit le nom complet auquel appartient un mot de nom.
 type nameOwner struct {
+	// id identifie le nom complet par ses mots de nom : deux détections d'un
+	// même nom qui ne diffèrent que par l'espacement (espace double ou
+	// insécable, fréquents à l'extraction d'un PDF ou d'un DOCX) sont une
+	// seule personne, et ne rendent pas le mot ambigu.
+	id string
 	// key est la forme normalisée du nom complet (clé du cache de cohérence).
 	key string
 	// canonical est la forme de surface du nom complet, celle que la
@@ -32,10 +38,23 @@ type nameOwner struct {
 // nameIndex associe un mot de nom normalisé au nom complet qui le porte.
 type nameIndex map[string]nameOwner
 
+// nameParticles sont les articles et particules qu'un nom porte parfois avec
+// une majuscule (« Marie Le Goff », « Jean De La Fontaine », « Ludwig Van
+// Beethoven »). Ce ne sont pas des mots de nom : un « Le » isolé ne désigne
+// personne, et le rapprocher d'une personne, ou le remplacer partout dans le
+// texte, masquerait un article.
+var nameParticles = map[string]bool{
+	"le": true, "la": true, "les": true, "l": true,
+	"de": true, "du": true, "des": true, "d": true,
+	"van": true, "von": true, "der": true, "den": true, "ter": true,
+	"da": true, "di": true, "do": true, "dos": true, "das": true,
+	"del": true, "della": true, "y": true,
+}
+
 // nameWords découpe un nom complet en mots de nom normalisés : ceux qui
 // commencent par une majuscule, débarrassés de la ponctuation qui les entoure.
-// Les particules (« de », « van ») et les mots en minuscules sont ignorés. Le
-// dernier mot retenu est le nom de famille.
+// Les particules (nameParticles), même capitalisées, et les mots en minuscules
+// sont ignorés. Le dernier mot retenu est le nom de famille.
 func nameWords(fullName string) []string {
 	var words []string
 	for _, tok := range strings.Fields(fullName) {
@@ -46,7 +65,11 @@ func nameWords(fullName string) []string {
 		if len(runes) == 0 || !unicode.IsUpper(runes[0]) {
 			continue
 		}
-		words = append(words, normalizeForFuzzy(tok))
+		word := normalizeForFuzzy(tok)
+		if nameParticles[word] {
+			continue
+		}
+		words = append(words, word)
 	}
 	return words
 }
@@ -80,15 +103,16 @@ func (ix nameIndex) add(fullName string) {
 	if len(words) < 2 {
 		return
 	}
+	id := strings.Join(words, " ")
 	key := normalizeForFuzzy(fullName)
 	for i, w := range words {
 		surname := i == len(words)-1
 		owner, seen := ix[w]
 		switch {
 		case !seen:
-			ix[w] = nameOwner{key: key, canonical: fullName, surname: surname}
+			ix[w] = nameOwner{id: id, key: key, canonical: fullName, surname: surname}
 		case owner.ambiguous:
-		case owner.key != key:
+		case owner.id != id:
 			ix[w] = nameOwner{ambiguous: true}
 		case surname && !owner.surname:
 			// « Martin Martin » : le mot est aussi nom de famille.
@@ -140,30 +164,79 @@ func (a *Anonymizer) mergeNames() bool {
 // session, puis anonymise : un nom seul rencontré avant son nom complet est
 // alors rapproché lui aussi.
 //
-// Sans effet sur un anonymiseur sans Config.MergeNameVariants. Les formes de
-// surface qui sont des secrets de la session sont ignorées.
+// La session ne connaît pas la configuration de l'anonymiseur : PrimeNames
+// retient toujours les noms, et seul le rapprochement dépend de
+// Config.MergeNameVariants. Les noms retenus sont des données personnelles :
+// ils restent dans la session jusqu'à Close() et figurent dans son
+// SessionState, qui passe alors en version 3. N'amorcer donc que la session
+// d'un anonymiseur qui rapproche les noms. Les formes de surface qui sont des
+// secrets de la session sont ignorées.
+//
+// Avec SetMaxEntities, la table des noms est bornée au même plafond que le
+// mapping : si les nouveaux noms le dépassaient, PrimeNames retourne
+// ErrSessionFull sans en retenir aucun.
 func (s *Session) PrimeNames(entities []ner.Entity) error {
 	if s.closed {
 		return ErrSessionClosed
 	}
+	var fresh []string
 	for _, ent := range entities {
 		if ent.Type != ner.TypePER || s.hasSecret(ent.Text) || !isFullName(ent.Text) {
 			continue
 		}
-		s.addName(ent.Text)
+		fresh = append(fresh, ent.Text)
+	}
+	if err := s.checkNamesCap(fresh); err != nil {
+		return err
+	}
+	for _, name := range fresh {
+		s.addName(name)
 	}
 	return nil
 }
 
-// addName retient un nom complet dans la session, une fois par forme
-// normalisée.
+// nameKey est la clé d'un nom complet dans la table de la session : ses mots
+// de nom, pour qu'un espacement différent ne le compte pas deux fois.
+func nameKey(fullName string) string {
+	return strings.Join(nameWords(fullName), " ")
+}
+
+// newNames compte les noms de names que la session ne retient pas encore,
+// chacun une fois.
+func (s *Session) newNames(names []string) int {
+	seen := make(map[string]bool, len(names))
+	n := 0
+	for _, name := range names {
+		key := nameKey(name)
+		if _, ok := s.names[key]; ok || seen[key] {
+			continue
+		}
+		seen[key] = true
+		n++
+	}
+	return n
+}
+
+// checkNamesCap retourne ErrSessionFull si retenir names ferait dépasser à la
+// table des noms le plafond de la session (SetMaxEntities).
+func (s *Session) checkNamesCap(names []string) error {
+	if s.maxEntities <= 0 {
+		return nil
+	}
+	if projected := len(s.names) + s.newNames(names); projected > s.maxEntities {
+		return fmt.Errorf("%w : %d noms > %d", ErrSessionFull, projected, s.maxEntities)
+	}
+	return nil
+}
+
+// addName retient un nom complet dans la session, une fois par nom (nameKey).
 func (s *Session) addName(fullName string) {
-	key := normalizeForFuzzy(fullName)
+	key := nameKey(fullName)
 	if _, ok := s.names[key]; ok {
 		return
 	}
 	// Clonée : la forme est une sous-chaîne du texte source.
-	s.names[strings.Clone(key)] = strings.Clone(fullName)
+	s.names[key] = strings.Clone(fullName)
 }
 
 // nameVariants retourne, pour chaque PER d'un seul mot de entities qui est une
@@ -245,6 +318,15 @@ func (a *Anonymizer) variantReplacement(ent ner.Entity, owner nameOwner, counter
 	// Clé clonée : elle peut être une sous-chaîne du texte source.
 	cache[strings.Clone(owner.key)] = placeholder
 	return placeholder, nil
+}
+
+// mapping retourne la table placeholder → valeur de la session. Sûr sur une
+// session nil.
+func (s *Session) mapping() map[string]string {
+	if s == nil {
+		return nil
+	}
+	return s.Mapping
 }
 
 // originalToPlaceholder retourne la table forme → placeholder de la session.

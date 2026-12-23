@@ -90,6 +90,11 @@ var ErrSessionFull = errors.New("anonymizer: plafond d'entités de la session at
 // SetMaxEntities borne le nombre d'entrées du mapping accumulé. Passé ce seuil,
 // Anonymize retourne ErrSessionFull sans rien produire. 0 (défaut) = illimité.
 //
+// Le même plafond borne, séparément, la table des noms complets retenus pour
+// le rapprochement des variantes de nom (Config.MergeNameVariants,
+// PrimeNames) : Anonymize et PrimeNames refusent aussi avec ErrSessionFull
+// un appel qui la ferait dépasser.
+//
 // Sur un serveur qui conserve des sessions nommées entre requêtes, ce plafond
 // transforme une croissance mémoire non bornée (donc un OOM à terme) en erreur
 // explicite et maîtrisable.
@@ -208,11 +213,20 @@ func (s *Session) State() SessionState {
 // ErrUnsupportedSessionState signale un état produit par une version ultérieure.
 var ErrUnsupportedSessionState = errors.New("anonymizer: version de SessionState non supportée")
 
+// ErrInvalidSessionState signale un état dont le contenu contredit sa version.
+var ErrInvalidSessionState = errors.New("anonymizer: SessionState invalide")
+
 // NewSessionFromState reconstruit une Session à partir d'un état sérialisé.
 // Le cache de cohérence est régénéré depuis OriginalToPlaceholder.
 func NewSessionFromState(st SessionState) (*Session, error) {
 	if st.Version > SessionStateVersion {
 		return nil, fmt.Errorf("%w : %d > %d", ErrUnsupportedSessionState, st.Version, SessionStateVersion)
+	}
+	// Des noms n'existent qu'à partir de la version 3 : un état antérieur qui
+	// en porte a été forgé ou altéré, et le réémettre en version 3 masquerait
+	// l'incohérence.
+	if len(st.Names) > 0 && st.Version < SessionStateVersion {
+		return nil, fmt.Errorf("%w : %d noms dans un état de version %d", ErrInvalidSessionState, len(st.Names), st.Version)
 	}
 
 	s := NewSession()
