@@ -29,6 +29,62 @@ func WithPostFilters(filters ...EntityFilter) RecognizerOption {
 	}
 }
 
+// SeparatorSplitFilter coupe une entité aux séparateurs de structure qu'elle
+// traverse : tabulation, barre verticale « | » et retour à la ligne. Le CRF ne
+// découpe ses séquences qu'aux fins de ligne et de phrase : dans un tableau
+// collé en texte, « Jean Dupont⇥Rennes » peut sortir en une seule PER, que la
+// restitution rendrait en bloc et qui cache au modèle la structure du tableau.
+//
+// Chaque morceau garde le type et la confiance de l'entité d'origine : un
+// morceau mal typé reste anonymisé, ce qui vaut mieux que de le laisser en
+// clair. Les morceaux sans lettre ni chiffre sont écartés, les espaces de bord
+// retirés. Une entité sans séparateur est rendue telle quelle.
+func SeparatorSplitFilter() EntityFilter {
+	isSeparator := func(r rune) bool {
+		return r == '\t' || r == '|' || r == '\n' || r == '\r'
+	}
+	return func(text string, entities []Entity) []Entity {
+		out := make([]Entity, 0, len(entities))
+		for _, e := range entities {
+			if !strings.ContainsFunc(e.Text, isSeparator) {
+				out = append(out, e)
+				continue
+			}
+			// Les offsets font foi : la forme est relue dans le texte quand il
+			// correspond, pour que chaque morceau reste aligné sur la source.
+			surface := e.Text
+			if e.Start >= 0 && e.End <= len(text) && e.Start <= e.End && text[e.Start:e.End] == e.Text {
+				surface = text[e.Start:e.End]
+			}
+			pieceStart := 0
+			flush := func(end int) {
+				piece := surface[pieceStart:end]
+				lead := len(piece) - len(strings.TrimLeftFunc(piece, unicode.IsSpace))
+				piece = strings.TrimSpace(piece)
+				if !strings.ContainsFunc(piece, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) {
+					return
+				}
+				start := e.Start + pieceStart + lead
+				out = append(out, Entity{
+					Text:       piece,
+					Type:       e.Type,
+					Start:      start,
+					End:        start + len(piece),
+					Confidence: e.Confidence,
+				})
+			}
+			for i, r := range surface {
+				if isSeparator(r) {
+					flush(i)
+					pieceStart = i + utf8.RuneLen(r)
+				}
+			}
+			flush(len(surface))
+		}
+		return out
+	}
+}
+
 // MinConfidenceFilter supprime les entités dont le score de confiance est
 // strictement inférieur à threshold. Utile pour éliminer les prédictions
 // hésitantes (ex. titres de poste mal étiquetés PER).
