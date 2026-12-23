@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -70,6 +71,19 @@ type Config struct {
 	// constante. La longueur ne dépend jamais de l'entité remplacée.
 	RedactMinRunes int
 	RedactMaxRunes int
+
+	// MergeNameVariants donne à un nom de famille seul (« Kerjean ») le
+	// placeholder du nom complet qui le porte (« Erwan Kerjean »), dans un
+	// appel et dans toute une Session. Le mot ne rapproche rien s'il
+	// appartient à plusieurs noms complets distincts (« Anne Kerjean »). La
+	// restitution rend le nom complet. Ne s'applique qu'avec ConsistentMap et
+	// les stratégies TagReplace et Consistent. Défaut : désactivé, chaque forme
+	// de surface a son placeholder.
+	MergeNameVariants bool
+	// MergeFirstNames étend MergeNameVariants au prénom seul (« Erwan »). Un
+	// prénom courant désigne plus souvent quelqu'un d'autre qu'un nom de
+	// famille : l'option est distincte. Sans effet sans MergeNameVariants.
+	MergeFirstNames bool
 }
 
 // ReplacerFunc permet un remplacement personnalisé.
@@ -246,6 +260,16 @@ func (a *Anonymizer) Anonymize(ctx context.Context, text string, opts ...Anonymi
 			secrets[ent.Text] = true
 		}
 	}
+	isSecretSurface := func(text string) bool {
+		return secrets[text] || params.session.hasSecret(text)
+	}
+	// variants : forme normalisée d'une PER d'un seul mot → nom complet dont
+	// elle prend le placeholder (MergeNameVariants). Calculé avant la boucle,
+	// sans changer l'ordre d'attribution : un texte sans variante garde
+	// exactement ses placeholders.
+	variants := a.nameVariants(entities, isSecretSurface, consistentCache, params)
+	// variantPlaceholders : placeholder attribué à chaque variante de l'appel.
+	variantPlaceholders := make(map[string]string)
 	for _, ent := range assignOrder {
 		// Les secrets court-circuitent toute stratégie : ni mapping, ni cache de
 		// cohérence, ni pseudonyme stable. Ils sont caviardés et perdus, sauf
@@ -282,6 +306,30 @@ func (a *Anonymizer) Anonymize(ctx context.Context, text string, opts ...Anonymi
 				sharedWithSecret[ent.Text] = true
 				exact = true
 				break
+			}
+			if owner, ok := variants[normalizeForFuzzy(ent.Text)]; ok {
+				placeholder, err := a.variantReplacement(ent, owner, counters, consistentCache, secrets, result, params)
+				if err != nil {
+					return nil, err
+				}
+				if placeholder != "" {
+					variantPlaceholders[normalizeForFuzzy(ent.Text)] = placeholder
+					// La variante n'écrase pas la valeur du mapping : le
+					// placeholder restitue le nom complet.
+					if _, ok := result.Mapping[placeholder]; !ok {
+						result.Mapping[placeholder] = owner.canonical
+					}
+					// Le nom complet est inscrit à son placeholder s'il ne l'est
+					// pas encore : une session restaurée reconstruit le cache
+					// depuis OriginalToPlaceholder.
+					if _, ok := result.OriginalToPlaceholder[owner.canonical]; !ok {
+						if _, ok := params.session.originalToPlaceholder()[owner.canonical]; !ok {
+							result.OriginalToPlaceholder[owner.canonical] = placeholder
+						}
+					}
+					result.OriginalToPlaceholder[ent.Text] = placeholder
+					continue
+				}
 			}
 			if useConsistentCache {
 				// Jamais le placeholder d'un secret par rapprochement flou : une
@@ -325,6 +373,8 @@ func (a *Anonymizer) Anonymize(ctx context.Context, text string, opts ...Anonymi
 				return nil, err
 			}
 			entityReplacements[i] = block
+		case !ner.IsSecretType(ent.Type) && !sharedWithSecret[ent.Text] && variantPlaceholders[normalizeForFuzzy(ent.Text)] != "":
+			entityReplacements[i] = variantPlaceholders[normalizeForFuzzy(ent.Text)]
 		case useConsistentCache && !ner.IsSecretType(ent.Type) && !sharedWithSecret[ent.Text]:
 			entityReplacements[i] = consistentCache[normalizeForFuzzy(ent.Text)]
 		default:
@@ -434,6 +484,13 @@ func (a *Anonymizer) Anonymize(ctx context.Context, text string, opts ...Anonymi
 			// Sous Redact, dropRedactedMappings a pu retirer l'entrée.
 			if _, kept := result.OriginalToPlaceholder[secret]; kept {
 				params.session.secrets[strings.Clone(secret)] = struct{}{}
+			}
+		}
+		if a.mergeNames() {
+			for _, ent := range entities {
+				if ent.Type == ner.TypePER && !isSecretSurface(ent.Text) && isFullName(ent.Text) {
+					params.session.addName(ent.Text)
+				}
 			}
 		}
 	}
@@ -596,20 +653,10 @@ func ConsistencyPass() AnonymizePass {
 
 		// Pour les entités PER multi-mots, ajouter chaque token majuscule
 		// séparément afin de couvrir les occurrences du prénom ou nom seul.
-		// Ne pas ajouter les tokens qui apparaissent dans plusieurs entités PER
-		// (évite les conflits sur les noms partagés comme "Dupont").
-		perTokenCount := make(map[string]int)
-		for _, ent := range result.Entities {
-			if ent.Type != ner.TypePER {
-				continue
-			}
-			for _, tok := range strings.Fields(ent.Text) {
-				runes := []rune(tok)
-				if len(runes) > 0 && unicode.IsUpper(runes[0]) {
-					perTokenCount[normalizeForFuzzy(tok)]++
-				}
-			}
-		}
+		// Ne pas ajouter les tokens qui apparaissent dans plusieurs noms
+		// complets distincts (évite les conflits sur les noms partagés comme
+		// "Dupont"). Un même nom cité plusieurs fois ne compte qu'une fois.
+		names := perNameIndex(result.Entities, nil)
 		for _, ent := range sortedByType {
 			if ent.Type != ner.TypePER || result.secretSurfaces[ent.Text] {
 				continue
@@ -628,7 +675,7 @@ func ConsistencyPass() AnonymizePass {
 					continue
 				}
 				norm := normalizeForFuzzy(tok)
-				if perTokenCount[norm] > 1 {
+				if names[norm].ambiguous {
 					continue
 				}
 				if _, exists := canonicalMap[norm]; !exists {
@@ -683,8 +730,12 @@ func ConsistencyPass() AnonymizePass {
 			}
 		}
 
+		// Parcours de gauche à droite : à chaque position, la correspondance la
+		// plus longue l'emporte. De droite à gauche, un mot isolé (« Dupont »)
+		// serait pris avant le nom complet qui le contient (« Jean Dupont »),
+		// et le nom complet rendu en deux placeholders.
 		var repls []textReplacement
-		for pos := len(text) - 1; pos >= 0; pos-- {
+		for pos := 0; pos < len(text); pos++ {
 			if covered[pos] {
 				continue
 			}
@@ -726,6 +777,8 @@ func ConsistencyPass() AnonymizePass {
 			}
 		}
 
+		// applyReplacements attend des remplacements triés par start décroissant.
+		slices.Reverse(repls)
 		return applyReplacements(text, repls)
 	}
 }
