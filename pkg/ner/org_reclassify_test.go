@@ -26,7 +26,7 @@ func TestOrganizationReclassifyFilter(t *testing.T) {
 		// Seules les PER sont reclassées.
 		{"Garage Le Goff", TypeLOC, TypeLOC},
 	}
-	filter := OrganizationReclassifyFilter(DefaultOrganizationPrefixes, DefaultLegalForms)
+	filter := OrganizationReclassifyFilter(DefaultOrganizationPrefixes(), DefaultLegalForms())
 	for _, c := range cases {
 		in := []Entity{{Text: c.text, Type: c.in, Start: 0, End: len(c.text), Confidence: 0.4}}
 		got := filter(c.text, in)

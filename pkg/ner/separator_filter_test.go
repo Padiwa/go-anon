@@ -38,3 +38,15 @@ func TestSeparatorSplitFilter_DropsEmptyPieces(t *testing.T) {
 		t.Errorf("got %v", got)
 	}
 }
+
+// Une entité dont la forme n'est pas à ses offsets est gardée entière : des
+// morceaux aux offsets dérivés d'une base fausse seraient écartés par
+// l'anonymiseur et resteraient en clair.
+func TestSeparatorSplitFilter_MisalignedEntityIsKeptWhole(t *testing.T) {
+	text := "Contact : Jean Dupont\tRennes"
+	e := Entity{Text: "Jean Dupont\tRennes", Type: TypePER, Start: 0, End: len("Jean Dupont\tRennes"), Confidence: 0.7}
+	got := SeparatorSplitFilter()(text, []Entity{e})
+	if len(got) != 1 || got[0] != e {
+		t.Errorf("got %v, want l'entité intacte", got)
+	}
+}

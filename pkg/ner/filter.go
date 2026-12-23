@@ -38,7 +38,8 @@ func WithPostFilters(filters ...EntityFilter) RecognizerOption {
 // Chaque morceau garde le type et la confiance de l'entité d'origine : un
 // morceau mal typé reste anonymisé, ce qui vaut mieux que de le laisser en
 // clair. Les morceaux sans lettre ni chiffre sont écartés, les espaces de bord
-// retirés. Une entité sans séparateur est rendue telle quelle.
+// retirés. Une entité sans séparateur, ou dont la forme n'est pas à ses
+// offsets dans le texte, est rendue telle quelle.
 func SeparatorSplitFilter() EntityFilter {
 	isSeparator := func(r rune) bool {
 		return r == '\t' || r == '|' || r == '\n' || r == '\r'
@@ -50,12 +51,17 @@ func SeparatorSplitFilter() EntityFilter {
 				out = append(out, e)
 				continue
 			}
-			// Les offsets font foi : la forme est relue dans le texte quand il
-			// correspond, pour que chaque morceau reste aligné sur la source.
-			surface := e.Text
-			if e.Start >= 0 && e.End <= len(text) && e.Start <= e.End && text[e.Start:e.End] == e.Text {
-				surface = text[e.Start:e.End]
+			// Les offsets des morceaux sont dérivés de ceux de l'entité : ils ne
+			// valent que si la forme est bien à cette place dans le texte.
+			// Sinon l'entité est gardée entière : des morceaux aux offsets
+			// invérifiables seraient écartés par Anonymize et resteraient en
+			// clair, alors que l'entité entière garde la vérification de sa
+			// forme.
+			if e.Start < 0 || e.End > len(text) || e.Start > e.End || text[e.Start:e.End] != e.Text {
+				out = append(out, e)
+				continue
 			}
+			surface := text[e.Start:e.End]
 			pieceStart := 0
 			flush := func(end int) {
 				piece := surface[pieceStart:end]

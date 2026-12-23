@@ -1,15 +1,24 @@
 package ner
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 )
 
-// DefaultOrganizationPrefixes liste les mots qui, en tête d'une PER, en font
-// une raison sociale : « Menuiserie Kerjean », « Garage Le Goff ». Comparés
-// sans tenir compte de la casse. Les mots qui sont aussi des prénoms ou des
-// noms de famille courants en sont exclus.
-var DefaultOrganizationPrefixes = []string{
+// DefaultOrganizationPrefixes retourne une copie de la liste des mots qui, en
+// tête d'une PER, en font une raison sociale : « Menuiserie Kerjean »,
+// « Garage Le Goff ». Comparés sans tenir compte de la casse. Les mots qui
+// sont aussi des prénoms ou des noms de famille courants en sont exclus.
+//
+// La liste est une copie : la modifier ne change pas le comportement par
+// défaut des autres Recognizer du processus. Pour une autre liste, la passer
+// à OrganizationReclassifyFilter.
+func DefaultOrganizationPrefixes() []string {
+	return slices.Clone(defaultOrganizationPrefixes)
+}
+
+var defaultOrganizationPrefixes = []string{
 	// Commerce et artisanat
 	"atelier", "boucherie", "boulangerie", "brasserie", "café", "carrosserie",
 	"charcuterie", "charpente", "charpentes", "couverture", "ébénisterie",
@@ -26,12 +35,17 @@ var DefaultOrganizationPrefixes = []string{
 	"société", "societe",
 }
 
-// DefaultLegalForms liste les formes juridiques qui, n'importe où dans une
-// PER, en font une organisation : « Kerjean SARL », « SCI Le Goff ».
-// Comparées en majuscules, points retirés (« S.A.R.L. » vaut « SARL ») ; un
-// mot qui n'est pas entièrement en majuscules n'est pas une forme juridique
-// (« Sa » n'est pas « SA »).
-var DefaultLegalForms = []string{
+// DefaultLegalForms retourne une copie de la liste des formes juridiques qui,
+// n'importe où dans une PER, en font une organisation : « Kerjean SARL »,
+// « SCI Le Goff ». Comparées en majuscules, points retirés (« S.A.R.L. » vaut
+// « SARL ») ; un mot qui n'est pas entièrement en majuscules n'est pas une
+// forme juridique (« Sa » n'est pas « SA »). Copie, comme
+// DefaultOrganizationPrefixes.
+func DefaultLegalForms() []string {
+	return slices.Clone(defaultLegalForms)
+}
+
+var defaultLegalForms = []string{
 	"SARL", "SAS", "SASU", "SA", "EURL", "SCI", "SNC", "SCOP", "SCP",
 	"SELARL", "SELAS", "EARL", "GAEC", "EI", "EIRL",
 }
@@ -81,7 +95,7 @@ func OrganizationReclassifyFilter(prefixes, legalForms []string) EntityFilter {
 // fragments.
 func WithOrganizationReclassify() RecognizerOption {
 	return func(rec *Recognizer) error {
-		rec.postFilters = append(rec.postFilters, OrganizationReclassifyFilter(DefaultOrganizationPrefixes, DefaultLegalForms))
+		rec.postFilters = append(rec.postFilters, OrganizationReclassifyFilter(defaultOrganizationPrefixes, defaultLegalForms))
 		return nil
 	}
 }
